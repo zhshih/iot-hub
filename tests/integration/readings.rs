@@ -128,7 +128,7 @@ async fn test_get_readings_with_query() {
     let readings = json["data"]["readings"].as_array().unwrap();
     assert_eq!(readings.len(), 2);
     assert!(json["data"]["has_more"].as_bool().unwrap());
-    assert!(json["data"]["next_cursor"].is_i64() || json["data"]["next_cursor"].is_null());
+    assert!(json["data"]["next_cursor"].is_string());
 }
 
 #[tokio::test]
@@ -260,7 +260,7 @@ async fn test_get_readings_pagination_multiple_pages() {
     assert_eq!(readings.len(), 2);
     assert!(json["data"]["has_more"].as_bool().unwrap());
 
-    let next_cursor = json["data"]["next_cursor"].as_i64().unwrap();
+    let next_cursor = json["data"]["next_cursor"].as_str().unwrap();
     println!("Next cursor: {}", next_cursor);
 
     let (status2, json2) = send_json::<()>(
@@ -277,7 +277,7 @@ async fn test_get_readings_pagination_multiple_pages() {
     assert_eq!(readings2.len(), 2);
     assert!(json2["data"]["has_more"].as_bool().unwrap());
 
-    let last_cursor = json2["data"]["next_cursor"].as_i64().unwrap();
+    let last_cursor = json2["data"]["next_cursor"].as_str().unwrap();
     let (_, json3) = send_json::<()>(
         test_app.app(),
         "GET",
@@ -289,4 +289,111 @@ async fn test_get_readings_pagination_multiple_pages() {
     let readings3 = json3["data"]["readings"].as_array().unwrap();
     assert_eq!(readings3.len(), 1);
     assert!(!json3["data"]["has_more"].as_bool().unwrap());
+}
+
+/// Walks every page via `next_cursor` and returns each reading's `value`, in page order.
+async fn collect_all_pages(test_app: &TestApp, device_id: DeviceId, limit: usize) -> Vec<f64> {
+    let mut values = Vec::new();
+    let mut cursor: Option<String> = None;
+
+    loop {
+        let uri = match &cursor {
+            Some(c) => format!("/{}/readings?limit={}&cursor={}", device_id, limit, c),
+            None => format!("/{}/readings?limit={}", device_id, limit),
+        };
+        let (status, json) = send_json::<()>(test_app.app(), "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        for r in json["data"]["readings"].as_array().unwrap() {
+            values.push(r["value"].as_f64().unwrap());
+        }
+
+        if !json["data"]["has_more"].as_bool().unwrap() {
+            return values;
+        }
+        cursor = Some(json["data"]["next_cursor"].as_str().unwrap().to_string());
+    }
+}
+
+fn assert_same_values(mut got: Vec<f64>, expected_count: usize) {
+    got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let expected: Vec<f64> = (0..expected_count).map(|i| i as f64).collect();
+    assert_eq!(got, expected, "pagination lost or duplicated readings");
+}
+
+#[tokio::test]
+#[serial]
+async fn test_get_readings_pagination_identical_timestamps_across_pages() {
+    let test_app = TestApp::new(READINGS_TABLE, routes()).await;
+    let device_id = DeviceId::new();
+    seed_default_owned_device(device_id).await;
+
+    // One batch, every reading sharing the exact same timestamp.
+    let ts = chrono::Utc::now();
+    let readings: Vec<_> = (0..7)
+        .map(|i| json!({ "arrived_timestamp": ts, "reading_type": "Temperature", "value": i as f64 }))
+        .collect();
+    let (status, _) = send_json(
+        test_app.app(),
+        "POST",
+        &format!("/{}/readings", device_id),
+        Some(json!(readings)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let values = collect_all_pages(&test_app, device_id, 3).await;
+    assert_same_values(values, 7);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_get_readings_pagination_distinct_timestamps_within_one_second() {
+    let test_app = TestApp::new(READINGS_TABLE, routes()).await;
+    let device_id = DeviceId::new();
+    seed_default_owned_device(device_id).await;
+
+    // Unique timestamps, but all inside the same wall-clock second.
+    let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:10Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let readings: Vec<_> = (0..5)
+        .map(|i| {
+            json!({
+                "arrived_timestamp": base + chrono::Duration::milliseconds(100 + 200 * i),
+                "reading_type": "Temperature",
+                "value": i as f64,
+            })
+        })
+        .collect();
+    let (status, _) = send_json(
+        test_app.app(),
+        "POST",
+        &format!("/{}/readings", device_id),
+        Some(json!(readings)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let values = collect_all_pages(&test_app, device_id, 1).await;
+    // Newest first: descending timestamps map to descending values here.
+    assert_eq!(values, vec![4.0, 3.0, 2.0, 1.0, 0.0]);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_get_readings_rejects_malformed_cursor() {
+    let test_app = TestApp::new(READINGS_TABLE, routes()).await;
+    let device_id = DeviceId::new();
+    seed_default_owned_device(device_id).await;
+
+    let (status, _) = send_json::<()>(
+        test_app.app(),
+        "GET",
+        &format!("/{}/readings?cursor=not-a-cursor", device_id),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

@@ -28,6 +28,7 @@ pub struct GetReadingResponse {
 pub struct GetPaginatedReadingResponse {
     pub device_id: DeviceId,
     pub readings: Vec<Reading>,
-    pub next_cursor: Option<i64>,
+    /// Opaque token; pass it back unchanged as `cursor` to fetch the next page.
+    pub next_cursor: Option<String>,
     pub has_more: bool,
 }
