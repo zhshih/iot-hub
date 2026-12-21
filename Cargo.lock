@@ -1239,6 +1239,7 @@ dependencies = [
  "axum",
  "axum-extra",
  "axum-prometheus",
+ "base64",
  "chrono",
  "dotenvy",
  "futures-util",

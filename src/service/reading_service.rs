@@ -1,6 +1,9 @@
 use crate::{
-    domain::ids::DeviceId, domain::reading::Reading, error::AppError,
-    repository::reading_repo::ReadingRepository, truncate_to_seconds,
+    domain::ids::DeviceId,
+    domain::reading::Reading,
+    error::AppError,
+    repository::reading_repo::{ReadingCursor, ReadingRepository},
+    truncate_to_seconds,
 };
 use chrono::{DateTime, Utc};
 
@@ -44,12 +47,13 @@ impl<R: ReadingRepository> ReadingService<R> {
         device_id: DeviceId,
         from: Option<chrono::DateTime<chrono::Utc>>,
         to: Option<chrono::DateTime<chrono::Utc>>,
-        cursor: Option<chrono::DateTime<chrono::Utc>>,
+        cursor: Option<ReadingCursor>,
         limit: Option<usize>,
     ) -> Result<crate::repository::reading_repo::PaginatedResult<Reading>, AppError> {
         let from = from.map(truncate_to_seconds);
         let to = to.map(truncate_to_seconds);
-        let cursor = cursor.map(truncate_to_seconds);
+        // The cursor is deliberately not truncated: it must keep the stored
+        // sub-second precision, or rows earlier in the same second get skipped.
         self.repo
             .get_readings_filtered_paginated(device_id, from, to, cursor, limit)
             .await
@@ -63,7 +67,7 @@ mod tests {
         domain::ids::DeviceId,
         domain::reading::{Reading, ReadingType},
         error::AppError,
-        repository::reading_repo::PaginatedResult,
+        repository::reading_repo::{PaginatedResult, ReadingCursor},
     };
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
@@ -81,7 +85,7 @@ mod tests {
                 device_id: DeviceId,
                 from: Option<DateTime<Utc>>,
                 to: Option<DateTime<Utc>>,
-                cursor: Option<DateTime<Utc>>,
+                cursor: Option<ReadingCursor>,
                 limit: Option<usize>,
             ) -> Result<PaginatedResult<Reading>, AppError>;
         }
@@ -133,10 +137,15 @@ mod tests {
         let r1 = make_test_reading(device_id);
         let r2 = make_test_reading(device_id);
 
+        let r2_cursor = ReadingCursor {
+            arrived_timestamp: r2.arrived_timestamp,
+            id: uuid::Uuid::new_v4(),
+        };
+
         let expected_result = PaginatedResult {
             data: vec![r1.clone(), r2.clone()],
             has_more: false,
-            next_cursor: Some(r2.arrived_timestamp),
+            next_cursor: Some(r2_cursor),
         };
 
         mock_repo
@@ -152,7 +161,38 @@ mod tests {
 
         assert_eq!(result.data.len(), 2);
         assert!(!result.has_more);
-        assert_eq!(result.next_cursor, Some(r2.arrived_timestamp));
+        assert_eq!(result.next_cursor, Some(r2_cursor));
+    }
+
+    #[tokio::test]
+    async fn test_get_readings_filtered_paginated_keeps_cursor_precision() {
+        let mut mock_repo = MockReadingRepository::new();
+        let device_id = DeviceId::new();
+
+        let cursor = ReadingCursor {
+            arrived_timestamp: DateTime::parse_from_rfc3339("2026-01-01T00:00:10.500123Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            id: uuid::Uuid::new_v4(),
+        };
+
+        mock_repo
+            .expect_get_readings_filtered_paginated()
+            .withf(move |_, _, _, c, _| *c == Some(cursor))
+            .return_once(|_, _, _, _, _| {
+                Ok(PaginatedResult {
+                    data: vec![],
+                    has_more: false,
+                    next_cursor: None,
+                })
+            });
+
+        let service = ReadingService::new(mock_repo);
+
+        service
+            .get_readings_filtered_paginated(device_id, None, None, Some(cursor), Some(5))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

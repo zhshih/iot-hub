@@ -6,6 +6,8 @@ use crate::{
     dto::reading::{
         GetPaginatedReadingResponse, GetReadingResponse, PostReadingResponse, ReadingRequest,
     },
+    error::{AppError, ValidationError},
+    repository::reading_repo::ReadingCursor,
     service::{device_service::DeviceService, reading_service::ReadingService},
     {app_state::AppState, domain::reading::Reading},
 };
@@ -17,7 +19,8 @@ use axum::{
     },
     response::Response,
 };
-use chrono::{TimeZone, Utc};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use utoipa::{IntoParams, ToSchema};
@@ -27,7 +30,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 pub struct ReadingQuery {
     pub from: Option<i64>,
     pub to: Option<i64>,
-    pub cursor: Option<i64>,
+    /// Opaque `next_cursor` from a previous page.
+    pub cursor: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -45,6 +49,35 @@ impl<T> OneOrMany<T> {
             OneOrMany::Many(v) => v,
         }
     }
+}
+
+/// Encodes the cursor as base64url so clients treat it as opaque rather than
+/// building or parsing it. The timestamp keeps microsecond (Postgres) precision.
+fn encode_cursor(cursor: &ReadingCursor) -> String {
+    let raw = format!(
+        "{}|{}",
+        cursor
+            .arrived_timestamp
+            .to_rfc3339_opts(SecondsFormat::Micros, true),
+        cursor.id
+    );
+    URL_SAFE_NO_PAD.encode(raw)
+}
+
+fn decode_cursor(token: &str) -> Result<ReadingCursor, AppError> {
+    let invalid =
+        || AppError::ValidationError(ValidationError::InvalidInput("Invalid cursor".into()));
+
+    let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| invalid())?;
+    let raw = String::from_utf8(bytes).map_err(|_| invalid())?;
+    let (ts, id) = raw.split_once('|').ok_or_else(invalid)?;
+
+    Ok(ReadingCursor {
+        arrived_timestamp: DateTime::parse_from_rfc3339(ts)
+            .map_err(|_| invalid())?
+            .with_timezone(&Utc),
+        id: id.parse().map_err(|_| invalid())?,
+    })
 }
 
 pub fn routes() -> OpenApiRouter<AppState> {
@@ -103,6 +136,7 @@ pub(crate) async fn post_readings(
     params(("device_id" = DeviceId, Path, description = "Device id"), ReadingQuery),
     responses(
         (status = 200, description = "Readings for the device, optionally filtered/paginated", body = ApiResponse<GetPaginatedReadingResponse>),
+        (status = 400, description = "Malformed cursor"),
         (status = 404, description = "Device not found, or not owned by the caller"),
     ),
     description = "Requires a Bearer JWT.",
@@ -122,9 +156,7 @@ pub(crate) async fn get_readings(
 
     let from = params.from.and_then(|ts| Utc.timestamp_opt(ts, 0).single());
     let to = params.to.and_then(|ts| Utc.timestamp_opt(ts, 0).single());
-    let cursor = params
-        .cursor
-        .and_then(|ts| Utc.timestamp_opt(ts, 0).single());
+    let cursor = params.cursor.as_deref().map(decode_cursor).transpose()?;
 
     let result = service
         .get_readings_filtered_paginated(device_id, from, to, cursor, params.limit)
@@ -133,7 +165,7 @@ pub(crate) async fn get_readings(
     Ok(Json(ApiResponse::success(GetPaginatedReadingResponse {
         device_id,
         readings: result.data,
-        next_cursor: result.next_cursor.map(|dt| dt.timestamp()),
+        next_cursor: result.next_cursor.as_ref().map(encode_cursor),
         has_more: result.has_more,
     })))
 }
@@ -215,6 +247,38 @@ async fn handle_socket(
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 _ => {}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_round_trips_with_microsecond_precision() {
+        let cursor = ReadingCursor {
+            arrived_timestamp: DateTime::parse_from_rfc3339("2026-01-01T00:00:10.500123Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            id: uuid::Uuid::new_v4(),
+        };
+
+        assert_eq!(decode_cursor(&encode_cursor(&cursor)).unwrap(), cursor);
+    }
+
+    #[test]
+    fn malformed_cursor_is_rejected() {
+        for token in [
+            "",
+            "not base64!",
+            "MTIz",
+            &URL_SAFE_NO_PAD.encode("bad|not-a-uuid"),
+        ] {
+            assert!(matches!(
+                decode_cursor(token),
+                Err(AppError::ValidationError(ValidationError::InvalidInput(_)))
+            ));
         }
     }
 }

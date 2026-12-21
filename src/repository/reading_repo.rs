@@ -6,14 +6,31 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres, query_builder::QueryBuilder};
+use sqlx::{FromRow, PgPool, Postgres, query_builder::QueryBuilder};
 use uuid::Uuid;
+
+/// Keyset position of the last reading on a page. `arrived_timestamp` alone
+/// isn't unique (it's client-supplied and batches often share one), so `id`
+/// breaks ties to give a total order. The timestamp must keep full precision.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub struct ReadingCursor {
+    pub arrived_timestamp: DateTime<Utc>,
+    pub id: Uuid,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct PaginatedResult<T> {
     pub data: Vec<T>,
-    pub next_cursor: Option<DateTime<Utc>>,
+    pub next_cursor: Option<ReadingCursor>,
     pub has_more: bool,
+}
+
+/// `Reading` has no `id` (it's DB-assigned), but pagination needs it for the cursor.
+#[derive(FromRow)]
+struct ReadingRow {
+    id: Uuid,
+    #[sqlx(flatten)]
+    reading: Reading,
 }
 
 #[async_trait::async_trait]
@@ -29,7 +46,7 @@ pub trait ReadingRepository: Send + Sync {
         device_id: DeviceId,
         from: Option<DateTime<Utc>>,
         to: Option<DateTime<Utc>>,
-        cursor: Option<DateTime<Utc>>,
+        cursor: Option<ReadingCursor>,
         limit: Option<usize>,
     ) -> Result<PaginatedResult<Reading>, AppError>;
 }
@@ -88,12 +105,12 @@ impl ReadingRepository for PgPool {
         device_id: DeviceId,
         from: Option<DateTime<Utc>>,
         to: Option<DateTime<Utc>>,
-        cursor: Option<DateTime<Utc>>,
+        cursor: Option<ReadingCursor>,
         limit: Option<usize>,
     ) -> Result<PaginatedResult<Reading>, AppError> {
         let limit = limit.unwrap_or(100);
 
-        let rows: Vec<Reading> = retry::read("get_readings_filtered_paginated", || async {
+        let rows: Vec<ReadingRow> = retry::read("get_readings_filtered_paginated", || async {
             let mut qb = QueryBuilder::new("SELECT * FROM readings WHERE device_id = ");
             qb.push_bind(device_id);
 
@@ -106,12 +123,17 @@ impl ReadingRepository for PgPool {
             }
 
             if let Some(cursor) = cursor {
-                qb.push(" AND arrived_timestamp < ").push_bind(cursor);
+                // Row comparison matches the ORDER BY below; both keys must sort the same direction.
+                qb.push(" AND (arrived_timestamp, id) < (")
+                    .push_bind(cursor.arrived_timestamp)
+                    .push(", ")
+                    .push_bind(cursor.id)
+                    .push(")");
             }
 
-            qb.push(" ORDER BY arrived_timestamp DESC ");
+            qb.push(" ORDER BY arrived_timestamp DESC, id DESC ");
             qb.push(" LIMIT ").push_bind(limit as i64 + 1);
-            qb.build_query_as::<Reading>().fetch_all(&*self).await
+            qb.build_query_as::<ReadingRow>().fetch_all(&*self).await
         })
         .await
         .map_err(|e| {
@@ -119,8 +141,13 @@ impl ReadingRepository for PgPool {
         })?;
 
         let has_more = rows.len() > limit;
-        let data = rows.into_iter().take(limit).collect::<Vec<_>>();
-        let next_cursor = data.last().map(|r| r.arrived_timestamp);
+        let mut rows = rows;
+        rows.truncate(limit);
+        let next_cursor = rows.last().map(|r| ReadingCursor {
+            arrived_timestamp: r.reading.arrived_timestamp,
+            id: r.id,
+        });
+        let data = rows.into_iter().map(|r| r.reading).collect::<Vec<_>>();
 
         Ok(PaginatedResult {
             data,
@@ -151,7 +178,7 @@ mod tests {
                 device_id: DeviceId,
                 from: Option<DateTime<Utc>>,
                 to: Option<DateTime<Utc>>,
-                cursor: Option<DateTime<Utc>>,
+                cursor: Option<ReadingCursor>,
                 limit: Option<usize>,
             ) -> Result<PaginatedResult<Reading>, AppError>;
         }
@@ -210,10 +237,15 @@ mod tests {
         let r2 = sample_reading(device_id, -20);
         let r3 = sample_reading(device_id, -10);
 
+        let r3_cursor = ReadingCursor {
+            arrived_timestamp: r3.arrived_timestamp,
+            id: Uuid::new_v4(),
+        };
+
         let expected_result = PaginatedResult {
             data: vec![r1.clone(), r2.clone(), r3.clone()],
             has_more: false,
-            next_cursor: Some(r3.arrived_timestamp),
+            next_cursor: Some(r3_cursor),
         };
 
         mock_repo
@@ -234,7 +266,7 @@ mod tests {
 
         assert_eq!(result.data.len(), 3);
         assert!(!result.has_more);
-        assert_eq!(result.next_cursor, Some(r3.arrived_timestamp));
+        assert_eq!(result.next_cursor, Some(r3_cursor));
     }
 
     #[tokio::test]
